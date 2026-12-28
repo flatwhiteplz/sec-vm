@@ -1,0 +1,17 @@
+# Secrets — HTB VPN profiles hold private keys
+*.ovpn
+
+# Not mine to redistribute — the EPUBs and anything derived from them
+humble-tech-book-bundle-*/
+*.epub
+
+# Generated / local-only: the built library, loot, notes and scratch space
+# live here and are mounted into the container. Nothing in it belongs in git.
+shared/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store

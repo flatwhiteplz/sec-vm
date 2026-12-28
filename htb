@@ -1,0 +1,206 @@
+#!/bin/bash
+# Kali box for Hack The Box: a dedicated Colima VM running one persistent Kali
+# container. It never touches your default Colima VM or Docker context.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SHARED="$ROOT/shared"
+
+PROFILE=htb
+IMAGE=htb-kali
+BOX=kali
+
+# VM size. CPU and memory apply on the next VM start; the disk can only grow.
+CPUS="${HTB_CPUS:-4}"
+MEMORY="${HTB_MEMORY:-4}"   # GiB
+DISK="${HTB_DISK:-60}"      # GiB
+
+die()  { echo "error: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+
+# Always talk to this VM's Docker, whatever the active context is.
+d() { docker --host "unix://${COLIMA_HOME:-$HOME/.colima}/$PROFILE/docker.sock" "$@"; }
+
+vm_running()  { colima status -p "$PROFILE" >/dev/null 2>&1; }
+box_exists()  { d container inspect "$BOX" >/dev/null 2>&1; }
+box_running() { [ "$(d container inspect -f '{{.State.Running}}' "$BOX" 2>/dev/null)" = true ]; }
+
+start_vm() {
+  vm_running && return
+  info "Starting VM '$PROFILE' (${CPUS} CPU, ${MEMORY} GiB RAM, ${DISK} GiB disk)"
+  mkdir -p "$SHARED"
+  # Only shared/ is mounted: the VM cannot see the rest of your home folder.
+  colima start -p "$PROFILE" \
+    --arch aarch64 --vm-type vz --runtime docker \
+    --cpus "$CPUS" --memory "$MEMORY" --disk "$DISK" \
+    --mount "$SHARED:w" \
+    --activate=false --ssh-config=false --ssh-agent=false
+}
+
+build_image() {
+  info "Building the Kali image"
+  d build "$@" -t "$IMAGE" "$ROOT"
+}
+
+start_box() {
+  box_running && return
+  if box_exists; then
+    d start "$BOX" >/dev/null
+    return
+  fi
+  d image inspect "$IMAGE" >/dev/null 2>&1 || build_image
+  info "Creating container '$BOX'"
+  # NET_ADMIN, tun and IPv6 are needed by the HTB VPN.
+  d run -d --init --name "$BOX" --hostname "$BOX" \
+    --cap-add NET_ADMIN --device /dev/net/tun \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    -v "$SHARED:/shared" \
+    "$IMAGE" >/dev/null
+}
+
+up() {
+  start_vm
+  start_box
+  # Copied in on every start, so edits here apply without rebuilding the image.
+  d cp "$ROOT/ask.py" "$BOX:/usr/local/bin/ask" >/dev/null
+  d exec "$BOX" mkdir -p /shared/library
+  d cp "$ROOT/tools.py" "$BOX:/shared/library/tools.py" >/dev/null
+}
+
+need_box() { vm_running && box_running || die "not running; start it with: ./htb up"; }
+
+vpn_stop() {
+  d exec "$BOX" sh -c 'pkill -x openvpn || exit 0
+    for i in 1 2 3 4 5; do pgrep -x openvpn >/dev/null || exit 0; sleep 1; done
+    pkill -9 -x openvpn || true'
+}
+
+vpn_start() {
+  local file="$1"
+  [ -f "$file" ] || die "no such file: $file"
+  up
+  vpn_stop
+  # Copied into the container so the key does not have to sit in shared/.
+  d cp "$file" "$BOX:/root/htb.ovpn" >/dev/null
+  d exec "$BOX" sh -c 'rm -f /var/log/htb-vpn.log
+    openvpn --config /root/htb.ovpn --daemon --log /var/log/htb-vpn.log' \
+    || { d exec "$BOX" cat /var/log/htb-vpn.log >&2 || true; die "openvpn did not start"; }
+  info "Connecting"
+  local i
+  for i in $(seq 1 30); do
+    if d exec "$BOX" grep -q 'Initialization Sequence Completed' /var/log/htb-vpn.log; then
+      info "Connected. Your IP (LHOST):"
+      d exec "$BOX" ip -4 -brief addr show dev tun0
+      return
+    fi
+    sleep 1
+  done
+  d exec "$BOX" tail -n 20 /var/log/htb-vpn.log >&2 || true
+  vpn_stop
+  die "VPN did not connect within 30s (log above)"
+}
+
+status() {
+  if ! vm_running; then echo "VM:   stopped"; return; fi
+  echo "VM:   running"
+  if ! box_running; then echo "Kali: stopped"; return; fi
+  echo "Kali: running"
+  echo "VPN:  $(d exec "$BOX" ip -4 -brief addr show dev tun0 2>/dev/null || echo disconnected)"
+}
+
+# The EPUB folder is outside the VM, so copy it in, convert, and clean up.
+books_build() {
+  d exec "$BOX" rm -rf /tmp/epubs
+  d cp "$1" "$BOX:/tmp/epubs" >/dev/null
+  d cp "$ROOT/books.py" "$BOX:/tmp/books.py" >/dev/null
+  local rc=0
+  d exec "$BOX" python3 /tmp/books.py build /tmp/epubs /shared/library || rc=$?
+  d exec "$BOX" rm -rf /tmp/epubs /tmp/books.py
+  return $rc
+}
+
+confirm() {
+  local answer
+  read -r -p "$1 [y/N] " answer || true
+  case "$answer" in y|Y) ;; *) die "cancelled" ;; esac
+}
+
+usage() {
+  cat <<'USAGE'
+Usage: ./htb <command>
+
+  up             create or start the VM and the Kali container
+  shell [cmd]    open a shell in Kali (or run a command); starts it if needed
+  vpn <file>     connect to HTB with a .ovpn file
+  vpn stop       disconnect
+  ask [question] ask the local LLM, which looks things up in the books
+                 (-t to think first; pipe in tool output; no question to chat)
+  books build <dir>   turn a folder of EPUBs into shared/library
+  books <args>   search and read it: list, toc, search, read
+  tools          write an index of installed tools (TOOLS.md)
+  tools <args>   query it: search <words>, have <name>
+  status         show VM, container and VPN state
+  down           stop the VM; everything in it is kept
+  rebuild        rebuild the image and recreate the container
+  destroy        delete the VM and everything in it (shared/ is kept)
+
+VM size: HTB_CPUS (4), HTB_MEMORY (4 GiB), HTB_DISK (60 GiB)
+USAGE
+}
+
+command -v colima >/dev/null || die "colima is not installed"
+command -v docker >/dev/null || die "the docker CLI is not installed"
+
+cmd="${1:-help}"
+[ $# -eq 0 ] || shift
+
+case "$cmd" in
+  up) up; status ;;
+  shell)
+    up
+    tty=-i; [ -t 0 ] && [ -t 1 ] && tty=-it
+    [ $# -gt 0 ] || set -- bash -l
+    d exec "$tty" -e "TERM=${TERM:-xterm-256color}" "$BOX" "$@"
+    ;;
+  vpn)
+    [ $# -eq 1 ] || die "usage: ./htb vpn <file.ovpn> | ./htb vpn stop"
+    if [ "$1" = stop ]; then need_box; vpn_stop; info "Disconnected"; else vpn_start "$1"; fi
+    ;;
+  ask)
+    up
+    tty=-i; [ -t 0 ] && [ -t 1 ] && tty=-it
+    d exec "$tty" -e "TERM=${TERM:-xterm-256color}" -e "HTB_MODEL=${HTB_MODEL:-qwen3.5:9b}" \
+      "$BOX" ask "$@"
+    ;;
+  books)
+    if [ "${1:-}" = build ]; then
+      [ $# -eq 2 ] && [ -d "$2" ] || die "usage: ./htb books build <folder of EPUBs>"
+      up
+      books_build "$2"
+    else
+      up
+      d exec "$BOX" python3 /shared/library/books.py "$@"
+    fi
+    ;;
+  tools)
+    up
+    # No args: regenerate the index. Otherwise pass through (search, have).
+    [ $# -gt 0 ] || set -- index
+    d exec "$BOX" python3 /shared/library/tools.py "$@"
+    ;;
+  status) status ;;
+  down) if vm_running; then colima stop -p "$PROFILE"; else echo "Already stopped"; fi ;;
+  rebuild)
+    confirm "Recreate the container? Anything in it outside /shared is lost."
+    start_vm
+    build_image --no-cache
+    if box_exists; then d rm -f "$BOX" >/dev/null; fi
+    start_box
+    ;;
+  destroy)
+    confirm "Delete VM '$PROFILE' and everything in it? (shared/ is kept)"
+    colima delete -p "$PROFILE" --data --force
+    ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
